@@ -2,7 +2,7 @@
 (openWB/core 3ced7f9ce), the commit installed with this update.
 
 API contracts are pinned against the installed commit, never against a
-branch HEAD. chargepoint_module.py itself is not changed by these tests.
+branch HEAD.
 """
 
 import ast
@@ -164,15 +164,12 @@ class _RecordingState:
 
 def test_error_path_passes_imported_and_exported_none(monkeypatch):
     """get_values hands imported=None and exported=None to the store once
-    the error counter is exceeded. This path runs only in the cycles 60 s
-    to 70 s after the first error (error_handling.py, ErrorTimerContext:
-    error_counter_exceeded uses timeout 60, __exit__ hides the exception
-    up to timeout + 10; later the exception leaves the context and
-    store.set is skipped). ChargepointValueStoreBroker.update
-    (modules/common/store/_chargepoint.py @3ced7f9ce) publishes imported
-    and exported only when they are not None, so get.imported keeps the
-    last meter reading. The error state stays in the store and is
-    published again on every following cycle until a read succeeds."""
+    the error counter is exceeded. _ExceededErrorContext is the window from
+    60 s to 70 s after the first error, in which the context still hides
+    the exception; test_go_e_control.py covers the time after it.
+    ChargepointValueStoreBroker.update (modules/common/store/_chargepoint.py
+    @3ced7f9ce) publishes imported and exported only when they are not None,
+    so get.imported keeps the last meter reading."""
     monkeypatch.setattr(cpm, "SingleComponentUpdateContext", _PassThroughContext)
     monkeypatch.setattr(cpm, "ChargepointState", _RecordingState)
     module = cpm.ChargepointModule.__new__(cpm.ChargepointModule)

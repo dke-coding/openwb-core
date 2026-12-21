@@ -12,6 +12,24 @@ Reference: https://github.com/goecharger/go-eCharger-API-v2
 License: GPLv3 (same as openWB software2)
 
 Changelog (dke fork):
+- 2026-12-22 v1.0.3 (code review 2026-12-21):
+  * FIX stale values after an outage: once ErrorTimerContext lets the
+    exception through (timeout + 10 s), get_values left the block
+    before store.set, and the core kept calculating with the last
+    measured values. Now the error state is stored in every cycle in
+    which the charger has been unreachable for longer than the timeout.
+  * FIX switch_phases no longer releases charging by itself. The charger
+    stays at frc=1 until the core sends the next current with
+    set_current; before, it resumed with the previous amp value.
+  * FIX interrupt_cp is no longer cancelled by the set_current call of
+    the same control cycle. The release afterwards happens only if the
+    core still wants current.
+  * FIX car null/0/5 (internal error/error) is no longer reported as
+    "plugged in": plug_state None keeps the last known value.
+  * FIX missing or null `eto` gives imported None (last meter reading is
+    kept) instead of 0.
+  * ADD warnings in fault_state for `car` errors, `err` and for values
+    the charger rejected in /api/set.
 - 2026-08-05 M1 v1.0.2:
   * FIX: `exported` added to parse_status output. Required positional
     arg of ChargepointState in core 2.2.1 (82510a223) -- the HEAD of
@@ -34,8 +52,9 @@ Changelog (dke fork):
     nrg[11], derived ones are not).
 """
 
+import threading
 import time
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from helpermodules.utils.error_handling import CP_ERROR, ErrorTimerContext
 from modules.chargepoints.go_e.config import GoE
@@ -62,6 +81,14 @@ FRC_NEUTRAL = 0           # Force state: neutral (charger decides)
 FRC_OFF = 1               # Force state: do not charge
 FRC_ON = 2                # Force state: force charging
 
+# Names of the `err` values, go-eCharger-API-v2 apikeys-en.md
+ERR_NAMES = {
+    1: "FiAc", 2: "FiDc", 3: "Phase", 4: "Overvolt", 5: "Overamp", 6: "Diode",
+    7: "PpInvalid", 8: "GndInvalid", 9: "ContactorStuck", 10: "ContactorMiss",
+    11: "FiUnknown", 12: "Unknown", 13: "Overtemp", 14: "NoComm",
+    15: "StatusLockStuckOpen", 16: "StatusLockStuckLocked",
+}
+
 # Status keys requested from the charger. M1: added "acu".
 STATUS_FILTER = "car,amp,acu,psm,frc,nrg,eto,wh,cbl,err,fwv,pha,ama,sse"
 
@@ -84,7 +111,15 @@ def parse_status(resp: Dict[str, Any], old_phases_in_use: int) -> Dict[str, Any]
       acu        allowed charging current in A (None if unknown)
     """
     car = int(resp.get("car") or 0)
-    plug_state = car != CAR_STATE_READY
+    # car null/0 (internal error) and 5 (error) say nothing about the plug.
+    # The store does not publish plug_state None, so the last value stays.
+    plug_state: Optional[bool]
+    if car == CAR_STATE_READY:
+        plug_state = False
+    elif car in (CAR_STATE_CHARGING, CAR_STATE_WAIT_CAR, CAR_STATE_COMPLETE):
+        plug_state = True
+    else:
+        plug_state = None
     charge_state = car == CAR_STATE_CHARGING
 
     nrg = resp.get("nrg") or [0] * 16
@@ -101,7 +136,10 @@ def parse_status(resp: Dict[str, Any], old_phases_in_use: int) -> Dict[str, Any]
     # with nrg[11], while U*I derived values are not.
     powers = [float(nrg[7]), float(nrg[8]), float(nrg[9])]
 
-    imported = float(resp.get("eto") or 0)
+    # None is not published by the store, so the last meter reading stays.
+    # A 0 here would look like a meter reset to the charge log.
+    eto = resp.get("eto")
+    imported = float(eto) if eto is not None else None
     # Required positional arg in core 2.2.1 (82510a223); a wallbox
     # never feeds back, so exported is constant 0.
     exported = 0.0
@@ -147,6 +185,43 @@ def parse_status(resp: Dict[str, Any], old_phases_in_use: int) -> Dict[str, Any]
     }
 
 
+def charger_warnings(resp: Dict[str, Any]) -> List[str]:
+    """Errors reported by the charger itself, as text for the user."""
+    warnings = []
+    car = int(resp.get("car") or 0)
+    if car == 0:
+        warnings.append("go-e meldet einen internen Fehler (car).")
+    elif car == CAR_STATE_ERROR:
+        warnings.append("go-e ist im Fehlerzustand (car=5).")
+    err = resp.get("err", 0)
+    if err is None:
+        warnings.append("go-e meldet einen internen Fehler (err).")
+    elif err:
+        warnings.append(f"go-e meldet Fehler {err} ({ERR_NAMES.get(err, 'unbekannt')}).")
+    return warnings
+
+
+class SharedState:
+    """State that has to survive the control cycle.
+
+    The core works on a deepcopy of the chargepoint and creates a new one
+    several times per cycle (control/data.py), so attributes set on a copy
+    are lost. interrupt_cp runs in a thread that can outlive its copy.
+    All copies therefore share this object. The lock also requires it: a
+    lock cannot be deep-copied, and the core would silently fall back to
+    using the module by reference.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cp_interrupted = False
+        self.target_amp = 0
+        self.rejected: Dict[str, str] = {}
+
+    def __deepcopy__(self, memo) -> "SharedState":
+        return self
+
+
 class ChargepointModule(AbstractChargepoint):
     def __init__(self, config: GoE) -> None:
         self.config = config
@@ -158,6 +233,7 @@ class ChargepointModule(AbstractChargepoint):
             CP_ERROR, hide_exception=True)
         self.session = req.get_http_session()
         self.old_phases_in_use = 3
+        self.shared = SharedState()
 
     # -------- HTTP helpers --------
 
@@ -169,6 +245,20 @@ class ChargepointModule(AbstractChargepoint):
         timeout = self.config.configuration.timeout
         return self.session.get(self._api_url(path), timeout=timeout).json()
 
+    def _api_set(self, key: str, value: int) -> None:
+        """Set one key. The charger answers {"key": true} or {"key": "<reason>"}.
+
+        A rejection is only recorded and shown by get_values. It is no
+        communication error and must not start the error timer. A missing
+        key is not treated as a rejection.
+        """
+        resp = self._api_get(f"set?{key}={value}")
+        answer = resp.get(key) if isinstance(resp, dict) else None
+        if answer is False or isinstance(answer, str):
+            self.shared.rejected[key] = f"go-e hat {key}={value} abgelehnt: {answer}"
+        else:
+            self.shared.rejected.pop(key, None)
+
     # -------- AbstractChargepoint interface --------
 
     def set_current(self, current: float) -> None:
@@ -178,48 +268,75 @@ class ChargepointModule(AbstractChargepoint):
         with SingleComponentUpdateContext(self.fault_state, update_always=False):
             with self.client_error_context:
                 amp = max(0, min(32, int(current)))
-                if amp == 0:
-                    self._api_get(f"set?frc={FRC_OFF}")
-                else:
-                    self._api_get(f"set?amp={amp}")
-                    self._api_get(f"set?frc={FRC_NEUTRAL}")
+                with self.shared.lock:
+                    self.shared.target_amp = amp
+                    if amp == 0:
+                        self._api_set("frc", FRC_OFF)
+                    else:
+                        self._api_set("amp", amp)
+                        # interrupt_cp releases the charger itself
+                        if not self.shared.cp_interrupted:
+                            self._api_set("frc", FRC_NEUTRAL)
 
     def get_values(self) -> None:
-        chargepoint_state = None
         with SingleComponentUpdateContext(self.fault_state):
-            with self.client_error_context:
-                resp = self._api_get(f"status?filter={STATUS_FILTER}")
-
-                parsed = parse_status(resp, self.old_phases_in_use)
-                self.old_phases_in_use = parsed["phases_in_use"]
-                chargepoint_state = ChargepointState(**parsed)
-
-                self.client_error_context.reset_error_counter()
-            if self.client_error_context.error_counter_exceeded():
-                chargepoint_state = ChargepointState(
-                    plug_state=None, charge_state=False,
-                    imported=None, exported=None,
-                    currents=[0]*3, phases_in_use=self.old_phases_in_use,
-                    power=0, evse_current=0.0)
+            try:
+                chargepoint_state = self._request_values()
+            except Exception:
+                # ErrorTimerContext hides exceptions until timeout + 10 s
+                self.store.set(self._error_state())
+                raise
             if chargepoint_state is not None:
                 self.store.set(chargepoint_state)
+            elif self.client_error_context.error_counter_exceeded():
+                self.store.set(self._error_state())
+
+    def _request_values(self) -> Optional[ChargepointState]:
+        """Returns None if client_error_context hides an exception."""
+        with self.client_error_context:
+            resp = self._api_get(f"status?filter={STATUS_FILTER}")
+
+            parsed = parse_status(resp, self.old_phases_in_use)
+            chargepoint_state = ChargepointState(**parsed)
+            self.old_phases_in_use = parsed["phases_in_use"]
+            warnings = charger_warnings(resp) + list(self.shared.rejected.values())
+            if warnings:
+                self.fault_state.warning(" ".join(warnings))
+
+            self.client_error_context.reset_error_counter()
+            return chargepoint_state
+        return None
+
+    def _error_state(self) -> ChargepointState:
+        """No current and no power; plug state and meter reading are kept."""
+        return ChargepointState(
+            plug_state=None, charge_state=False,
+            imported=None, exported=None,
+            currents=[0]*3, phases_in_use=self.old_phases_in_use,
+            power=0, evse_current=0.0)
 
     def switch_phases(self, phases_to_use: int) -> None:
+        """Leaves charging stopped; the next set_current releases it."""
         with SingleComponentUpdateContext(self.fault_state, update_always=False):
             with self.client_error_context:
                 psm = PSM_1P if phases_to_use == 1 else PSM_3P
-                self._api_get(f"set?frc={FRC_OFF}")
+                self._api_set("frc", FRC_OFF)
                 time.sleep(1)
-                self._api_get(f"set?psm={psm}")
+                self._api_set("psm", psm)
+                # The core waits for this thread before it sends a current
                 time.sleep(2)
-                self._api_get(f"set?frc={FRC_NEUTRAL}")
 
     def interrupt_cp(self, duration: int) -> None:
         with SingleComponentUpdateContext(self.fault_state, update_always=False):
             with self.client_error_context:
-                self._api_get(f"set?frc={FRC_OFF}")
+                with self.shared.lock:
+                    self._api_set("frc", FRC_OFF)
+                    self.shared.cp_interrupted = True
                 time.sleep(duration)
-                self._api_get(f"set?frc={FRC_NEUTRAL}")
+                with self.shared.lock:
+                    self.shared.cp_interrupted = False
+                    if self.shared.target_amp > 0:
+                        self._api_set("frc", FRC_NEUTRAL)
 
     def clear_rfid(self) -> None:
         """No-op: go-e manages RFID tags internally via its own UI."""
