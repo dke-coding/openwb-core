@@ -114,12 +114,17 @@ class Beobachter:
         if not text:
             return
         with self._log_sperre:
-            if self.protokoll:
-                with open(self.protokoll, "a", encoding="ascii", newline="\n") as f:
-                    f.write(text)
-            else:
-                sys.stdout.write(text)
-                sys.stdout.flush()
+            try:
+                if self.protokoll:
+                    with open(self.protokoll, "a", encoding="ascii", newline="\n") as f:
+                        f.write(text)
+                else:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+            except OSError as fehler:
+                # Aus einem paho-Callback heraus wuerde der Fehler den Netzwerk-Thread beenden (volle Platte).
+                print("Protokoll nicht schreibbar, %d Zeilen verloren: %s" % (len(eintraege), fehler),
+                      file=sys.stderr, flush=True)
 
     def _bei_verbindung_fuer(self, name):
         def bei_verbindung(client, userdata, flags, reason_code, properties=None):

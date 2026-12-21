@@ -124,12 +124,16 @@ class Spiegel:
         zeile = json.dumps({"zeit": _zeit(), "ereignis": ereignis, "topic": topic}, ensure_ascii=True,
                            separators=(",", ":")) + "\n"
         with self._log_sperre:
-            if self.protokoll:
-                with open(self.protokoll, "a", encoding="ascii", newline="\n") as f:
-                    f.write(zeile)
-            else:
-                sys.stdout.write(zeile)
-                sys.stdout.flush()
+            try:
+                if self.protokoll:
+                    with open(self.protokoll, "a", encoding="ascii", newline="\n") as f:
+                        f.write(zeile)
+                else:
+                    sys.stdout.write(zeile)
+                    sys.stdout.flush()
+            except OSError as fehler:
+                # Aus einem paho-Callback heraus wuerde der Fehler den Netzwerk-Thread beenden (volle Platte).
+                print("Protokoll nicht schreibbar: %s: %s" % (fehler, zeile.strip()), file=sys.stderr, flush=True)
 
     def _bei_quellverbindung(self, client, userdata, flags, reason_code, properties=None):
         if reason_code.is_failure:

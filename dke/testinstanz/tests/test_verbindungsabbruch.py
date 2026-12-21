@@ -188,6 +188,27 @@ def test_stopp_ohne_ziel_meldet_und_endet(aufbau, spiegel):
     assert spiegel.ereignisse()[-1] == "ziel_nicht_geleert"
 
 
+def test_volle_platte_beendet_die_verbindung_nicht(aufbau, spiegel, tmp_path, capsys):
+    """Ein Fehler im Callback beendet sonst den Netzwerk-Thread von paho, ohne dass der Dienst endet."""
+    protokoll, spiegel.protokoll = spiegel.protokoll, str(tmp_path)
+    aufbau.weg_test.trenne()
+    aufbau.weg_anlage.trenne()
+    assert _warte(lambda: capsys.readouterr().err.count("Protokoll nicht schreibbar") >= 1)
+    aufbau.weg_test.offen = aufbau.weg_anlage.offen = True
+    assert _warte(lambda: len(aufbau.anlage.verbindungen) == 2 and aufbau.anlage.verbindungen[-1].abos == [QUELLE])
+    assert _warte(spiegel.ziel.is_connected)
+    aufbau.anlage.veroeffentliche(QUELLE, "4711")
+    assert _warte(lambda: aufbau.test.retained == {ZIEL: b"4711"})
+    spiegel.protokoll = protokoll
+
+
+def test_beobachter_schreibfehler_wird_gemeldet(tmp_path, capsys):
+    b = bb.Beobachter({"seiten": [{"name": "anlage", "host": "a", "topics": [FEHLER]},
+                                  {"name": "test", "host": "t", "topics": [FEHLER]}], "protokoll": str(tmp_path)})
+    b.schreibe_takt()
+    assert "2 Zeilen verloren" in capsys.readouterr().err
+
+
 def test_beobachter_trennung_und_retained(aufbau, tmp_path):
     pfad = tmp_path / "beobachter.jsonl"
     aufbau.anlage.veroeffentliche(FEHLER, "0")
