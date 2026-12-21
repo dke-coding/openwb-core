@@ -92,11 +92,15 @@ def neue_zeilen(alt, aktuell):
 
 
 def _lies_zustand(pfad):
+    """None ohne Zustand (Erstlauf). ValueError, wenn die Datei nicht brauchbar ist."""
     if not os.path.exists(pfad):
         return None
     with open(pfad, encoding="ascii") as f:
         zustand = json.load(f)
-    return list(zustand["zeilen"])
+    alt = zustand.get("zeilen") if isinstance(zustand, dict) else None
+    if not isinstance(alt, list) or not all(isinstance(x, str) for x in alt):
+        raise ValueError("zeilen fehlt oder ungueltig")
+    return alt
 
 
 def _schreibe_zustand(pfad, hashes):
@@ -151,7 +155,12 @@ def lauf(k, jetzt=None):
     gelesen = zeilen(ergebnis.stdout)
     hashes = [_hash(z) for z in gelesen]
     zustand_pfad = os.path.join(ablage, "zustand.json")
-    alt = _lies_zustand(zustand_pfad)
+    try:
+        alt = _lies_zustand(zustand_pfad)
+    except ValueError as fehler:
+        # Ohne Zustand weiter: alles ablegen (Dopplungen moeglich) statt ab jetzt jeden Lauf abzubrechen.
+        _ereignis(ablage, jetzt, "zustand_defekt", fehlertext=str(fehler)[:FEHLERTEXT_MAX])
+        alt = []
     tagesdatei = "main-%s.txt" % jetzt.date().isoformat()
     if not gelesen:
         _ereignis(ablage, jetzt, "abruf", neu=0, datei=tagesdatei)

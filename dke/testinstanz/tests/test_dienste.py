@@ -121,6 +121,24 @@ def _hole(port, pfad):
     return daten
 
 
+def test_lesefilter_trennt_stummen_client(tmp_path, monkeypatch):
+    """Ein Client, der verbindet und nichts sendet, darf keinen Thread auf Dauer festhalten."""
+    monkeypatch.setattr(lf, "CLIENT_ZEITGRENZE_S", 0.3)
+    server = lf.baue_server({"lauschen": "127.0.0.1", "port": 0, "ziel": "127.0.0.1"}, 1,
+                            str(tmp_path / "zugriffe.jsonl"))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(server.server_address, timeout=5) as stumm:
+            assert stumm.recv(1) == b""
+        with socket.create_connection(server.server_address, timeout=5) as halb:
+            halb.sendall(b"GET /api/status HTTP/1.1\r\n")
+            assert halb.recv(1) == b""
+        assert _hole(server.server_address[1], "/api/set?frc=1") == (200, b"{}")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_lesefilter_main_zwei_endpunkte(tmp_path):
     a, b = _Station("a"), _Station("b")
     pa, pb = _freier_port(), _freier_port()
@@ -161,11 +179,12 @@ def test_spiegel_main_mit_beispielkonfig(tmp_path):
         assert _warte(lambda: z.retained.get("openWB/mqtt/counter/11/get/power") == b"1500.0")
         q.veroeffentliche("openWB/bat/2/get/soc", "55")
         assert _warte(lambda: z.retained.get("openWB/mqtt/bat/12/get/soc") == b"55")
+        assert set(z.retained) == {"openWB/mqtt/counter/11/get/power", "openWB/mqtt/bat/12/get/soc"}
     finally:
         dienst.stopp()
         q.stopp()
         z.stopp()
-    assert set(z.retained) == {"openWB/mqtt/counter/11/get/power", "openWB/mqtt/bat/12/get/soc"}
+    assert z.retained == {}
     for v in q.verbindungen:
         assert v.client_id == "owb-spiegel-quelle"
         assert PUBLISH not in [t for t, _ in v.pakete] and v.publish == []

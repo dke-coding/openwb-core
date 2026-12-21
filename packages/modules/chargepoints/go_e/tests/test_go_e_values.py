@@ -9,6 +9,8 @@ silently. Sources for the fixture values:
   107 kW to load management.
 - snapshot_idle: live API dump 2026-05-15 (cp6, no vehicle,
   cbl=null) documented in Notion "Code & Live-Installation".
+
+Only sse is invented (990004, 990005).
 """
 
 import pytest
@@ -36,7 +38,7 @@ def snapshot_charging():
         "fwv": "60.5",
         "pha": [False, False, False, True, True, True],
         "ama": 32,
-        "sse": "219465",
+        "sse": "990004",
     }
 
 
@@ -59,7 +61,7 @@ def snapshot_idle():
         "fwv": "60.5",
         "pha": [False, False, False, True, True, True],
         "ama": 32,
-        "sse": "219485",
+        "sse": "990005",
     }
 
 

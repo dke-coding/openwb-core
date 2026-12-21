@@ -4,7 +4,11 @@
 Liest benannte Topics am Broker der Anlage (nur Abonnement, nie Veroeffentlichung) und veroeffentlicht die
 Nutzlast unveraendert und retained am Broker der Testinstanz unter openWB/mqtt/<typ>/<id>/get/<feld>
 (Geraet "MQTT" der openWB). Bleibt ein Quell-Topic laenger als frische_s aus, loescht der Spiegel den
-retained Wert am Ziel einmal (leere Nutzlast), damit die Testinstanz keine alten Werte sieht.
+retained Wert am Ziel (leere Nutzlast), damit die Testinstanz keine alten Werte sieht. War das Ziel dabei
+getrennt, holt er das Loeschen nach der Neuverbindung nach. Beim Stopp loescht er alle gespiegelten Werte.
+
+Einen retained Wert liefert der Broker der Anlage nach jeder Verbindung, sein Alter ist unbekannt. Er wird
+gespiegelt, gilt aber nie als Lebenszeichen: Frisch bleibt oder wird ein Topic nur durch laufende Werte.
 
 paho-mqtt 2.1.0 (CallbackAPIVersion.VERSION2). Dienst: python3 spiegel.py --konfig <json>
 """
@@ -107,37 +111,74 @@ class Spiegel:
         self._log_sperre = threading.Lock()
         self._ende = threading.Event()
         self._pruefer = None
+        self._ziel_getrennt = False
         self.quelle = _client(k["quelle"].get("client_id", "owb-spiegel-quelle"))
         self.quelle.on_connect = self._bei_quellverbindung
         self.quelle.on_message = self.bei_quellnachricht
+        self.quelle.on_disconnect = self._bei_trennung_fuer("getrennt")
         self.ziel = _client(k["ziel"].get("client_id", "owb-spiegel-ziel"))
+        self.ziel.on_connect = self._bei_zielverbindung
+        self.ziel.on_disconnect = self._bei_trennung_fuer("ziel_getrennt")
 
     def _ereignis(self, ereignis, topic=None):
         zeile = json.dumps({"zeit": _zeit(), "ereignis": ereignis, "topic": topic}, ensure_ascii=True,
                            separators=(",", ":")) + "\n"
         with self._log_sperre:
-            if self.protokoll:
-                with open(self.protokoll, "a", encoding="ascii", newline="\n") as f:
-                    f.write(zeile)
-            else:
-                sys.stdout.write(zeile)
-                sys.stdout.flush()
+            try:
+                if self.protokoll:
+                    with open(self.protokoll, "a", encoding="ascii", newline="\n") as f:
+                        f.write(zeile)
+                else:
+                    sys.stdout.write(zeile)
+                    sys.stdout.flush()
+            except OSError as fehler:
+                # Aus einem paho-Callback heraus wuerde der Fehler den Netzwerk-Thread beenden (volle Platte).
+                print("Protokoll nicht schreibbar: %s: %s" % (fehler, zeile.strip()), file=sys.stderr, flush=True)
 
     def _bei_quellverbindung(self, client, userdata, flags, reason_code, properties=None):
         if reason_code.is_failure:
+            self._ereignis("abgelehnt")
             return
         client.subscribe([(topic, 0) for topic in sorted(self.abbild)])
         self._ereignis("verbunden")
+
+    def _bei_zielverbindung(self, client, userdata, flags, reason_code, properties=None):
+        if reason_code.is_failure:
+            self._ereignis("ziel_abgelehnt")
+            return
+        # publish mit QoS 0 geht verloren, solange das Ziel getrennt ist
+        with self._sperre:
+            for topic in sorted(self.veraltet):
+                self._loesche(topic)
+            war_getrennt, self._ziel_getrennt = self._ziel_getrennt, False
+        if war_getrennt:
+            self._ereignis("ziel_wieder_verbunden")
+
+    def _bei_trennung_fuer(self, ereignis):
+        def bei_trennung(client, userdata, flags, reason_code, properties=None):
+            if self._ende.is_set():
+                return
+            if client is self.ziel:
+                self._ziel_getrennt = True
+            self._ereignis(ereignis)
+        return bei_trennung
+
+    def _loesche(self, topic):
+        return self.ziel.publish(self.abbild[topic], b"", qos=0, retain=True)
 
     def bei_quellnachricht(self, client, userdata, msg):
         ziel_topic = self.abbild.get(msg.topic)
         if ziel_topic is None:
             return
-        self.ziel.publish(ziel_topic, msg.payload, qos=0, retain=True)
+        retained = getattr(msg, "retain", False)
         with self._sperre:
-            self.letzte[msg.topic] = self.uhr()
             war_veraltet = msg.topic in self.veraltet
-            self.veraltet.discard(msg.topic)
+            if retained and war_veraltet:
+                return
+            self.ziel.publish(ziel_topic, msg.payload, qos=0, retain=True)
+            if not retained:
+                self.letzte[msg.topic] = self.uhr()
+                self.veraltet.discard(msg.topic)
         if war_veraltet:
             self._ereignis("wieder_frisch", msg.topic)
 
@@ -150,9 +191,9 @@ class Spiegel:
                     continue
                 if jetzt - self.letzte.get(topic, self.start_zeit) > self.frische_s:
                     self.veraltet.add(topic)
+                    self._loesche(topic)
                     neu_veraltet.append(topic)
         for topic in neu_veraltet:
-            self.ziel.publish(self.abbild[topic], b"", qos=0, retain=True)
             self._ereignis("veraltet", topic)
 
     def _pruefzyklus(self):
@@ -173,9 +214,19 @@ class Spiegel:
         self._ende.set()
         if self._pruefer is not None:
             self._pruefer.join(timeout=5)
-        for client in (self.quelle, self.ziel):
-            client.disconnect()
-            client.loop_stop()
+        self.quelle.disconnect()
+        self.quelle.loop_stop()
+        self._leere_ziel()
+        self.ziel.disconnect()
+        self.ziel.loop_stop()
+
+    def _leere_ziel(self):
+        """Ohne laufenden Spiegel altern die Werte am Ziel unbemerkt."""
+        try:
+            for meldung in [self._loesche(topic) for topic in sorted(self.abbild)]:
+                meldung.wait_for_publish(timeout=2)
+        except RuntimeError:
+            self._ereignis("ziel_nicht_geleert")
 
 
 def main(argv=None):
