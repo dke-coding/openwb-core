@@ -6,13 +6,16 @@ on:
     branches:
       - dke
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up Python 3.9
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.9.12"
       - name: Install dependencies
@@ -28,7 +31,6 @@ jobs:
       - name: Test with pytest
         run: |
           PYTHONPATH=packages python -m pytest packages --log-cli-level=DEBUG
-          PYTHONPATH=runs python -m pytest packages --log-cli-level=DEBUG
   testinstanz:
     runs-on: ubuntu-24.04
     strategy:
@@ -38,9 +40,9 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
