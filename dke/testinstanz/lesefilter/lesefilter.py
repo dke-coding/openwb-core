@@ -23,6 +23,7 @@ import threading
 import time
 
 PFAD_MAX = 2000
+CLIENT_ZEITGRENZE_S = 10
 _FILTER = re.compile(r"filter=[a-z0-9,]{1,200}")
 _ANTWORT_LEER = b"{}"
 _ANTWORT_ZIELFEHLER = b'{"fehler":"ziel"}'
@@ -93,6 +94,8 @@ def _baue_handler(endpunkt, zeitgrenze_s, protokoll):
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = "owb-lesefilter"
         sys_version = ""
+        # Je Lese- und Schreibvorgang zum Client; ein stummer Client haelt sonst einen Thread fest.
+        timeout = CLIENT_ZEITGRENZE_S
 
         def log_message(self, format, *args):
             pass

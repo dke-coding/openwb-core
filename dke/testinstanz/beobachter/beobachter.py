@@ -3,7 +3,10 @@
 
 Abonniert je Seite ("anlage", "test") benannte Topics und schreibt nur JSON-Zeilen in eine Datei:
 - "aenderung" bei neuem oder anderem Wert eines Topics auf /fault_state oder /boot_done,
-- "takt" alle takt_s je Seite und Topic mit letztem Wert und Alter.
+- "takt" alle takt_s je Seite und Topic mit letztem Wert und Alter,
+- "verbunden", "getrennt" und "abgelehnt" je Seite.
+"retained": true heisst, dass der Wert beim Verbinden vom Broker kam. Sein wahres Alter ist unbekannt,
+alter_s zaehlt dann ab dem Empfang. Ein erneut gelieferter gleicher retained Wert setzt alter_s nicht zurueck.
 Veroeffentlicht nie. paho-mqtt 2.1.0 (CallbackAPIVersion.VERSION2).
 Dienst: python3 beobachter.py --konfig <json>
 """
@@ -102,6 +105,7 @@ class Beobachter:
                                  client_id=seite.get("client_id", "owb-beobachter-" + name),
                                  clean_session=True, protocol=mqtt.MQTTv311)
             client.on_connect = self._bei_verbindung_fuer(name)
+            client.on_disconnect = self._bei_trennung_fuer(name)
             client.on_message = self._bei_nachricht_fuer(name)
             self.clients[name] = client
 
@@ -120,23 +124,32 @@ class Beobachter:
     def _bei_verbindung_fuer(self, name):
         def bei_verbindung(client, userdata, flags, reason_code, properties=None):
             if reason_code.is_failure:
+                self._schreibe([{"zeit": _zeit(), "ereignis": "abgelehnt", "seite": name}])
                 return
             client.subscribe([(topic, 0) for topic in self.seiten[name]["topics"]])
+            self._schreibe([{"zeit": _zeit(), "ereignis": "verbunden", "seite": name}])
         return bei_verbindung
+
+    def _bei_trennung_fuer(self, name):
+        def bei_trennung(client, userdata, flags, reason_code, properties=None):
+            if not self._ende.is_set():
+                self._schreibe([{"zeit": _zeit(), "ereignis": "getrennt", "seite": name}])
+        return bei_trennung
 
     def _bei_nachricht_fuer(self, name):
         def bei_nachricht(client, userdata, msg):
-            self.bei_nachricht(name, msg.topic, msg.payload)
+            self.bei_nachricht(name, msg.topic, msg.payload, msg.retain)
         return bei_nachricht
 
-    def bei_nachricht(self, seite, topic, nutzlast):
+    def bei_nachricht(self, seite, topic, nutzlast, retained=False):
         nutzlast = bytes(nutzlast)
         with self._sperre:
             vorher = self.werte.get((seite, topic))
-            self.werte[(seite, topic)] = (nutzlast, self.uhr())
+            if not (retained and vorher is not None and vorher[0] == nutzlast):
+                self.werte[(seite, topic)] = (nutzlast, self.uhr(), bool(retained))
         if topic.endswith(_AENDERUNG_ENDUNGEN) and (vorher is None or vorher[0] != nutzlast):
             self._schreibe([{"zeit": _zeit(), "ereignis": "aenderung", "seite": seite, "topic": topic,
-                             "wert": _text(nutzlast)}])
+                             "wert": _text(nutzlast), "retained": bool(retained)}])
 
     def schreibe_takt(self):
         jetzt = self.uhr()
@@ -149,7 +162,8 @@ class Beobachter:
                     eintraege.append({
                         "zeit": zeit, "ereignis": "takt", "seite": seite["name"], "topic": topic,
                         "wert": None if wert is None else _text(wert[0]),
-                        "alter_s": None if wert is None else round(jetzt - wert[1], 1)})
+                        "alter_s": None if wert is None else round(jetzt - wert[1], 1),
+                        "retained": None if wert is None else wert[2]})
         self._schreibe(eintraege)
 
     def _taktschleife(self):

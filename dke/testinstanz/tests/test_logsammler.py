@@ -329,3 +329,19 @@ def test_echtes_cat(tmp_path, quelle):
     k = konfig(tmp_path, quelle, befehl=["cat"])
     assert ls.lauf(k, JETZT) == 0
     assert tagesdatei(k).read_bytes() == bloecke(0, 6)
+
+
+@pytest.mark.parametrize("inhalt", [b"", b"{", b"null", b"{}", b'{"zeilen": [1]}', b"\xff"])
+def test_defekter_zustand_haelt_den_dienst_nicht_an(tmp_path, quelle, inhalt):
+    k = konfig(tmp_path, quelle)
+    quelle.setze(b"", bloecke(0, 30))
+    assert ls.lauf(k, JETZT) == 0
+    (pathlib.Path(k["ablage"]) / "zustand.json").write_bytes(inhalt)
+    quelle.setze(b"", bloecke(0, 31))
+    assert ls.lauf(k, JETZT) == 0
+    namen = [e["ereignis"] for e in ereignisse(k)]
+    assert namen == ["erstlauf", "abruf", "zustand_defekt", "luecke_moeglich", "abruf"]
+    assert tagesdatei(k).read_bytes() == bloecke(0, 30) + bloecke(0, 31)
+    quelle.setze(b"", bloecke(0, 32))
+    assert ls.lauf(k, JETZT) == 0
+    assert tagesdatei(k).read_bytes() == bloecke(0, 30) + bloecke(0, 32)

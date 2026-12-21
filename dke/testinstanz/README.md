@@ -26,12 +26,16 @@ nutzen nur Dokumentationsnetze (192.0.2.0/24, 198.51.100.0/24). Die echten Konfi
 - `spiegel/spiegel.py`: abonniert benannte Topics `openWB/<typ>/<id>/get/<feld>` am Broker der Anlage
   (nie Veroeffentlichung, kein `openWB/#`) und veroeffentlicht sie retained als
   `openWB/mqtt/<typ>/<id>/get/<feld>` am Broker der Testinstanz (Geraet "MQTT"). Bleibt ein Topic
-  laenger als `frische_s` aus, wird der Zielwert einmal geloescht.
+  laenger als `frische_s` aus, wird der Zielwert geloescht, nach einer Trennung des Ziels noch einmal.
+  Ein retained Wert der Anlage wird gespiegelt, gilt aber nie als Lebenszeichen. Beim Stopp loescht der
+  Dienst alle gespiegelten Werte am Ziel; nach einem harten Abbruch bleiben sie bis zum Neustart stehen.
 - `beobachter/beobachter.py`: liest an beiden Brokern benannte Topics und schreibt Aenderungen von
-  `fault_state` und `boot_done` sowie alle `takt_s` den letzten Wert je Topic.
+  `fault_state` und `boot_done` sowie alle `takt_s` den letzten Wert je Topic, dazu Verbindung, Trennung
+  und Ablehnung je Broker. `"retained": true` heisst: Wert kam beim Verbinden, wahres Alter unbekannt.
 - `logsammler/logsammler.py`: holt je Lauf `main.log.1` und `main.log` der Testinstanz in einem Aufruf
   und haengt nur neue, vollstaendige Zeilen an `main-<JJJJ-MM-TT>.txt` an (Ueberlapp mit den letzten
-  200 Zeilen, `luecke_moeglich` wenn keiner gefunden wird). Aufbewahrung 14 Tage.
+  200 Zeilen, `luecke_moeglich` wenn keiner gefunden wird). Aufbewahrung 14 Tage. Eine unbrauchbare
+  `zustand.json` meldet er als `zustand_defekt` und legt dann alles Gelesene ab (Dopplungen moeglich).
 - `logsammler/owb-log-lesen.sh`: Lesebefehl auf der VM (siehe unten).
 - `installer/owb-install-gepinnt.sh`: Installer fuer VM 119, abgeleitet aus `openwb-install.sh`.
 - `systemd/`: Einheiten fuer CT 124/125. Benutzer `owb-testinstanz` (kein root), Code unter
@@ -88,6 +92,10 @@ Unterschiede zu `openwb-install.sh` (Stand cf803dc8):
 - Grenze aus dem Installer: `install_packages.sh` holt weiter Pakete von repo.mosquitto.org und das
   PHP-Paket von openwb.de, `atreboot.sh` fuehrt bei jedem Start pip aus. Das ist kein `master`, aber
   externer Stand.
+- Die Langzeitpflege von Debian 11 endete am 31.08.2026 (debian.org, Meldung vom 31.08.2026). Die
+  Paketquellen koennen seitdem nach archive.debian.org umziehen; dann scheitert `apt-get update` und der
+  Installer bricht ab. Vor T2 auf der VM pruefen: `apt-get -q update` muss mit Exit 0 enden. Der
+  Installer stellt die Quellen nicht um.
 - Laufzeit ohne Proxy: `openwb2.service` bekommt keine Proxy-Variablen. Ohne direkten Internetzugang
   meldet `runs/setup_network.sh` keine Verbindung, `atreboot.sh` setzt hasInet=0 und laesst
   `install_packages.sh`, pip und den Versionsabruf aus. Dafuer stehen bei jedem Start der openWB die
