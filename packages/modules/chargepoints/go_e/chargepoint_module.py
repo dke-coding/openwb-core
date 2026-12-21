@@ -29,7 +29,8 @@ Changelog (dke fork):
   * FIX missing or null `eto` gives imported None (last meter reading is
     kept) instead of 0.
   * ADD warnings in fault_state for `car` errors, `err` and for values
-    the charger rejected in /api/set.
+    the charger rejected in /api/set. If it rejects `amp`, charging is
+    stopped, because it would continue with the previous current.
 - 2026-08-05 M1 v1.0.2:
   * FIX: `exported` added to parse_status output. Required positional
     arg of ChargepointState in core 2.2.1 (82510a223) -- the HEAD of
@@ -215,7 +216,7 @@ class SharedState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.cp_interrupted = False
-        self.target_amp = 0
+        self.release_allowed = False
         self.rejected: Dict[str, str] = {}
 
     def __deepcopy__(self, memo) -> "SharedState":
@@ -245,8 +246,9 @@ class ChargepointModule(AbstractChargepoint):
         timeout = self.config.configuration.timeout
         return self.session.get(self._api_url(path), timeout=timeout).json()
 
-    def _api_set(self, key: str, value: int) -> None:
+    def _api_set(self, key: str, value: int) -> bool:
         """Set one key. The charger answers {"key": true} or {"key": "<reason>"}.
+        Returns False if the charger rejected the value.
 
         A rejection is only recorded and shown by get_values. It is no
         communication error and must not start the error timer. A missing
@@ -256,8 +258,9 @@ class ChargepointModule(AbstractChargepoint):
         answer = resp.get(key) if isinstance(resp, dict) else None
         if answer is False or isinstance(answer, str):
             self.shared.rejected[key] = f"go-e hat {key}={value} abgelehnt: {answer}"
-        else:
-            self.shared.rejected.pop(key, None)
+            return False
+        self.shared.rejected.pop(key, None)
+        return True
 
     # -------- AbstractChargepoint interface --------
 
@@ -269,11 +272,16 @@ class ChargepointModule(AbstractChargepoint):
             with self.client_error_context:
                 amp = max(0, min(32, int(current)))
                 with self.shared.lock:
-                    self.shared.target_amp = amp
+                    # Until the charger has accepted amp it still holds the
+                    # previous, possibly higher value: never release then.
+                    self.shared.release_allowed = False
                     if amp == 0:
+                        self.shared.rejected.pop("amp", None)
+                        self._api_set("frc", FRC_OFF)
+                    elif not self._api_set("amp", amp):
                         self._api_set("frc", FRC_OFF)
                     else:
-                        self._api_set("amp", amp)
+                        self.shared.release_allowed = True
                         # interrupt_cp releases the charger itself
                         if not self.shared.cp_interrupted:
                             self._api_set("frc", FRC_NEUTRAL)
@@ -299,6 +307,10 @@ class ChargepointModule(AbstractChargepoint):
             parsed = parse_status(resp, self.old_phases_in_use)
             chargepoint_state = ChargepointState(**parsed)
             self.old_phases_in_use = parsed["phases_in_use"]
+            if parsed["plug_state"] is False:
+                # psm is sent only at a phase switch, so a rejection would
+                # otherwise be shown long after the charging session
+                self.shared.rejected.clear()
             warnings = charger_warnings(resp) + list(self.shared.rejected.values())
             if warnings:
                 self.fault_state.warning(" ".join(warnings))
@@ -335,7 +347,7 @@ class ChargepointModule(AbstractChargepoint):
                 time.sleep(duration)
                 with self.shared.lock:
                     self.shared.cp_interrupted = False
-                    if self.shared.target_amp > 0:
+                    if self.shared.release_allowed:
                         self._api_set("frc", FRC_NEUTRAL)
 
     def clear_rfid(self) -> None:

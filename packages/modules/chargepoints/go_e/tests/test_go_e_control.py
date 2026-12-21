@@ -256,6 +256,41 @@ def test_rejected_value_is_reported(module, charger, answer):
     assert module.fault_state.fault_state == FaultStateLevel.NO_ERROR
 
 
+def test_rejected_amp_never_releases(module, charger):
+    """The charger still holds the previous, higher current."""
+    charger.rejects["amp"] = "value out of range"
+    module.set_current(6)
+    assert charger.set_calls == [("amp", 6), ("frc", 1)]
+
+
+def test_interruption_does_not_release_if_amp_was_not_accepted(module, charger, monkeypatch):
+    module.set_current(16)
+
+    def amp_times_out():
+        charger.reachable = False
+        module.set_current(6)
+        charger.reachable = True
+    interrupt_with(module, charger, monkeypatch, amp_times_out)
+    assert charger.status["amp"] == 16
+    assert charger.status["frc"] == cpm.FRC_OFF
+
+
+def test_rejection_is_not_shown_after_it_became_irrelevant(module, charger):
+    charger.rejects["amp"] = "value out of range"
+    module.set_current(16)
+    module.set_current(0)
+    module.get_values()
+    assert module.fault_state.fault_state == FaultStateLevel.NO_ERROR
+
+    charger.rejects["psm"] = "not possible"
+    module.switch_phases(1)
+    module.get_values()
+    assert "psm=1" in module.fault_state.fault_str
+    charger.status["car"] = 1
+    module.get_values()
+    assert module.fault_state.fault_state == FaultStateLevel.NO_ERROR
+
+
 def test_empty_answer_is_no_rejection(module, charger):
     """The read filter of the test instance answers /api/set with {}."""
     module._api_get = lambda path: {}
