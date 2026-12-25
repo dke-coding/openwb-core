@@ -54,3 +54,34 @@ jobs:
       - name: Test with pytest
         run: |
           python -m pytest dke/testinstanz/tests -p no:cacheprovider
+  gitleaks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: Install Gitleaks (pinned version and checksum)
+        run: |
+          file=gitleaks_8.30.1_linux_x64.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/$file"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $file" | sha256sum -c -
+          tar -xzf "$file" gitleaks
+      - name: Self-test (a scanner that never fires looks like a clean repository)
+        run: |
+          probe=$(mktemp -d)
+          typ="RSA PRIV""ATE KEY"
+          {
+            printf -- '-----%s %s-----\n' "BEG""IN" "$typ"
+            head -c 1200 /dev/urandom | base64 -w 64
+            printf -- '-----%s %s-----\n' "E""ND" "$typ"
+          } > "$probe/probe.txt"
+          rc=0
+          "$RUNNER_TEMP/gitleaks" dir "$probe" --redact --no-banner --exit-code 9 || rc=$?
+          test "$rc" -eq 9
+      - name: Scan the new commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git cat-file -e "$BASE^{commit}"
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner --ignore-gitleaks-allow --log-opts="$BASE..HEAD" .
